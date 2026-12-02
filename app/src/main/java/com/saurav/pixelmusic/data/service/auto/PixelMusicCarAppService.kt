@@ -1,0 +1,354 @@
+package com.saurav.pixelmusic.data.service.auto
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.graphics.drawable.BitmapDrawable
+import android.media.session.MediaSession
+import android.os.Build
+import android.os.Bundle
+import android.support.v4.media.session.MediaSessionCompat
+import androidx.car.app.CarAppService
+import androidx.car.app.CarContext
+import androidx.car.app.Screen
+import androidx.car.app.ScreenManager
+import androidx.car.app.Session
+import androidx.car.app.SessionInfo
+import androidx.car.app.media.MediaPlaybackManager
+import androidx.car.app.model.CarIcon
+import androidx.car.app.validation.HostValidator
+import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.IconCompat
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.session.MediaBrowser
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionToken
+import coil.imageLoader
+import coil.request.ImageRequest
+import coil.request.SuccessResult
+import com.google.common.util.concurrent.ListenableFuture
+import com.saurav.pixelmusic.data.database.EngagementDao
+import com.saurav.pixelmusic.data.model.Lyrics
+import com.saurav.pixelmusic.data.model.Song
+import com.saurav.pixelmusic.data.preferences.PlaylistPreferencesRepository
+import com.saurav.pixelmusic.data.repository.MusicRepository
+import com.saurav.pixelmusic.data.service.MusicNotificationProvider
+import com.saurav.pixelmusic.data.service.MusicService
+import com.saurav.pixelmusic.edition.EditionHooks
+import com.saurav.pixelmusic.utils.MediaItemBuilder
+import dagger.hilt.EntryPoint
+import dagger.hilt.InstallIn
+import dagger.hilt.android.EntryPointAccessors
+import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import timber.log.Timber
+
+class PixelMusicCarAppService : CarAppService() {
+
+    @EntryPoint
+    @InstallIn(SingletonComponent::class)
+    interface CarAppEntryPoint {
+        fun musicRepository(): MusicRepository
+        fun playlistPreferencesRepository(): PlaylistPreferencesRepository
+        fun engagementDao(): EngagementDao
+        fun editionHooks(): EditionHooks
+    }
+
+    override fun createHostValidator(): HostValidator {
+        return HostValidator.ALLOW_ALL_HOSTS_VALIDATOR
+    }
+
+    override fun onCreateSession(sessionInfo: SessionInfo): Session {
+        val entryPoint = EntryPointAccessors.fromApplication(
+            applicationContext,
+            CarAppEntryPoint::class.java
+        )
+        return PixelMusicCarSession(applicationContext, entryPoint)
+    }
+}
+
+class PixelMusicCarSession(
+    private val appContext: Context,
+    private val entryPoint: PixelMusicCarAppService.CarAppEntryPoint
+) : Session() {
+
+    private val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var browserFuture: ListenableFuture<MediaBrowser>? = null
+    private var mediaBrowser: MediaBrowser? = null
+
+    lateinit var state: AutoCarSessionState
+        private set
+
+    override fun onCreateScreen(intent: Intent): Screen {
+        state = AutoCarSessionState(
+            carContext = carContext,
+            appContext = appContext,
+            sessionScope = sessionScope,
+            musicRepository = entryPoint.musicRepository(),
+            playlistPreferencesRepository = entryPoint.playlistPreferencesRepository(),
+            engagementDao = entryPoint.engagementDao(),
+            editionHooks = entryPoint.editionHooks(),
+            browserProvider = { mediaBrowser }
+        )
+
+        lifecycle.addObserver(object : DefaultLifecycleObserver {
+            override fun onCreate(owner: LifecycleOwner) {
+                connectMediaBrowser()
+            }
+
+            override fun onDestroy(owner: LifecycleOwner) {
+                state.setLyricsOnPlayerEnabled(false)
+                state.stopLyricSyncLoop()
+                browserFuture?.let { MediaBrowser.releaseFuture(it) }
+                browserFuture = null
+                mediaBrowser = null
+                sessionScope.cancel()
+            }
+        })
+
+        val rootScreen = AutoHomeTabScreen(carContext, state)
+        if (intent.action == SHOW_MEDIA_PLAYBACK_ACTION) {
+            carContext.getCarService(ScreenManager::class.java).push(rootScreen)
+            return AutoNowPlayingScreen(carContext, state)
+        }
+        return rootScreen
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == SHOW_MEDIA_PLAYBACK_ACTION) {
+            val screenManager = carContext.getCarService(ScreenManager::class.java)
+            if (screenManager.top !is AutoNowPlayingScreen) {
+                screenManager.push(AutoNowPlayingScreen(carContext, state))
+            }
+        }
+    }
+
+    private fun connectMediaBrowser() {
+        val sessionToken = SessionToken(
+            appContext,
+            ComponentName(appContext, MusicService::class.java)
+        )
+        val future = MediaBrowser.Builder(carContext, sessionToken).buildAsync()
+        browserFuture = future
+        future.addListener(
+            {
+                runCatching {
+                    val browser = future.get()
+                    mediaBrowser = browser
+                    registerPlatformToken(browser)
+                    browser.addListener(object : Player.Listener {
+                        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                            state.onTrackOrPlaybackChanged()
+                        }
+
+                        override fun onIsPlayingChanged(isPlaying: Boolean) {
+                            state.onTrackOrPlaybackChanged()
+                        }
+                    })
+                    state.onTrackOrPlaybackChanged()
+                }.onFailure { error ->
+                    Timber.tag("PixelMusicCar").e(error, "Failed to connect MediaBrowser")
+                }
+            },
+            ContextCompat.getMainExecutor(carContext)
+        )
+    }
+
+    private fun registerPlatformToken(browser: MediaBrowser) {
+        val tokenFuture = browser.sendCustomCommand(
+            SessionCommand(MusicNotificationProvider.CUSTOM_COMMAND_GET_PLATFORM_TOKEN, Bundle.EMPTY),
+            Bundle.EMPTY
+        )
+        tokenFuture.addListener(
+            {
+                runCatching {
+                    val result = tokenFuture.get()
+                    val platformToken = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        result.extras.getParcelable(
+                            MusicNotificationProvider.EXTRA_PLATFORM_TOKEN,
+                            MediaSession.Token::class.java
+                        )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        result.extras.getParcelable(MusicNotificationProvider.EXTRA_PLATFORM_TOKEN)
+                    }
+                    if (platformToken != null) {
+                        val compatToken = MediaSessionCompat.Token.fromToken(platformToken)
+                        val playbackManager =
+                            carContext.getCarService(CarContext.MEDIA_PLAYBACK_SERVICE) as MediaPlaybackManager
+                        playbackManager.registerMediaPlaybackToken(compatToken)
+                    }
+                }.onFailure { error ->
+                    Timber.tag("PixelMusicCar").e(error, "Failed to register MediaPlaybackToken")
+                }
+            },
+            ContextCompat.getMainExecutor(carContext)
+        )
+    }
+
+    companion object {
+        private const val SHOW_MEDIA_PLAYBACK_ACTION = "androidx.car.app.media.action.SHOW_MEDIA_PLAYBACK"
+    }
+}
+
+class AutoCarSessionState(
+    val carContext: CarContext,
+    val appContext: Context,
+    val sessionScope: CoroutineScope,
+    val musicRepository: MusicRepository,
+    val playlistPreferencesRepository: PlaylistPreferencesRepository,
+    val engagementDao: EngagementDao,
+    val editionHooks: EditionHooks,
+    private val browserProvider: () -> MediaBrowser?
+) {
+    var lyricsOnPlayerEnabled: Boolean = false
+        private set
+
+    private var cachedLyricsSongId: String? = null
+    private var cachedLyrics: Lyrics? = null
+    private var lastSentLyricLine: String? = null
+    private var lyricSyncJob: Job? = null
+    private val listeners = mutableSetOf<() -> Unit>()
+
+    fun addStateListener(listener: () -> Unit) {
+        listeners.add(listener)
+    }
+
+    fun removeStateListener(listener: () -> Unit) {
+        listeners.remove(listener)
+    }
+
+    fun currentBrowser(): MediaBrowser? = browserProvider()
+
+    fun currentMediaItem(): MediaItem? = currentBrowser()?.currentMediaItem
+
+    fun onTrackOrPlaybackChanged() {
+        val currentId = currentMediaItem()?.mediaId
+        if (currentId != cachedLyricsSongId) {
+            cachedLyricsSongId = null
+            cachedLyrics = null
+            lastSentLyricLine = null
+            if (lyricsOnPlayerEnabled) {
+                sendLyricLineToService(null)
+            }
+        }
+        listeners.toList().forEach { it.invoke() }
+    }
+
+    fun setLyricsOnPlayerEnabled(enabled: Boolean) {
+        lyricsOnPlayerEnabled = enabled
+        if (enabled) {
+            startLyricSyncLoop()
+        } else {
+            stopLyricSyncLoop()
+            sendLyricLineToService(null)
+        }
+        listeners.toList().forEach { it.invoke() }
+    }
+
+    fun startLyricSyncLoop() {
+        if (lyricSyncJob?.isActive == true) return
+        lyricSyncJob = sessionScope.launch {
+            while (isActive) {
+                if (lyricsOnPlayerEnabled) {
+                    val browser = currentBrowser()
+                    val item = browser?.currentMediaItem
+                    if (browser != null && item != null) {
+                        val lyrics = loadLyricsForMediaId(item.mediaId)
+                        val synced = lyrics?.synced
+                        val lineText = if (!synced.isNullOrEmpty()) {
+                            val posMs = browser.currentPosition.toInt()
+                            synced.lastOrNull { it.time <= posMs }?.line
+                        } else {
+                            null
+                        }
+                        if (lineText != lastSentLyricLine) {
+                            lastSentLyricLine = lineText
+                            sendLyricLineToService(lineText)
+                        }
+                    }
+                }
+                delay(400L)
+            }
+        }
+    }
+
+    fun stopLyricSyncLoop() {
+        lyricSyncJob?.cancel()
+        lyricSyncJob = null
+    }
+
+    suspend fun loadLyricsForMediaId(mediaId: String): Lyrics? {
+        if (cachedLyricsSongId == mediaId && cachedLyrics != null) {
+            return cachedLyrics
+        }
+        val song = musicRepository.getSong(mediaId).first() ?: return null
+        val lyrics = runCatching { musicRepository.getLyrics(song) }.getOrNull()
+        cachedLyricsSongId = mediaId
+        cachedLyrics = lyrics
+        return lyrics
+    }
+
+    private fun sendLyricLineToService(line: String?) {
+        val browser = currentBrowser() ?: return
+        val args = Bundle().apply {
+            if (!line.isNullOrBlank()) {
+                putString(MusicNotificationProvider.EXTRA_LYRIC_LINE, line)
+            }
+        }
+        browser.sendCustomCommand(
+            SessionCommand(MusicNotificationProvider.CUSTOM_COMMAND_SET_AUTO_LYRIC_LINE, Bundle.EMPTY),
+            args
+        )
+    }
+
+    fun playSongs(songs: List<Song>, startIndex: Int = 0) {
+        if (songs.isEmpty()) return
+        val browser = currentBrowser() ?: return
+        val mediaItems = songs.map { MediaItemBuilder.buildForExternalController(appContext, it) }
+        val safeIndex = startIndex.coerceIn(0, mediaItems.lastIndex)
+        browser.setMediaItems(mediaItems, safeIndex, 0L)
+        browser.prepare()
+        browser.play()
+    }
+
+    fun seekTo(positionMs: Long) {
+        currentBrowser()?.seekTo(positionMs.coerceAtLeast(0L))
+    }
+
+    suspend fun loadArtworkCarIcon(rawUri: String?, fallbackResId: Int): CarIcon {
+        val fallback = CarIcon.Builder(IconCompat.createWithResource(carContext, fallbackResId)).build()
+        val uri = MediaItemBuilder.externalControllerArtworkUri(appContext, rawUri) ?: return fallback
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val request = ImageRequest.Builder(appContext)
+                    .data(uri)
+                    .size(256)
+                    .allowHardware(false)
+                    .build()
+                val result = appContext.imageLoader.execute(request)
+                val bitmap = (result as? SuccessResult)?.drawable?.let {
+                    (it as? BitmapDrawable)?.bitmap
+                }
+                if (bitmap != null) {
+                    CarIcon.Builder(IconCompat.createWithBitmap(bitmap)).build()
+                } else {
+                    fallback
+                }
+            }.getOrDefault(fallback)
+        }
+    }
+}
