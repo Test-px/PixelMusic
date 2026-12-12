@@ -1,0 +1,44 @@
+package com.saurav.pixelmusic.data.addon
+
+data class AddonManifest(
+    val id: String,
+    val name: String,
+    val version: String,
+    val resources: List<String>
+)
+
+data class AddonSource(
+    val storageKey: String,
+    val id: String,
+    val name: String,
+    val version: String,
+    val resources: List<String>,
+    val rootUrl: String,
+    val enabled: Boolean = true,
+    val addedAtMs: Long = System.currentTimeMillis()
+)
+
+data class AddonSearchTrack(
+    val id: String,
+    val title: String,
+    val artist: String? = null,
+    val artists: List<String> = emptyList(),
+    val album: String? = null,
+    val durationSec: Int? = null,
+    val format: String? = null,
+    val isrc: String? = null,
+    val streamUrl: String? = null
+)
+
+data class AddonStreamResult(
+    val playableUri: String,
+    val mimeType: String?,
+    val format: String?,
+    val bitDepth: Int?,
+    val sampleRate: Int?,
+    val bitrate: Int?,
+    val headers: Map<String, String> = emptyMap(),
+    val sourceId: String,
+    val sourceName: String,
+    val isDashManifest: Boolean = false
+)
