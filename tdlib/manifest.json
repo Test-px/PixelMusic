@@ -1,0 +1,55 @@
+{
+  "version": "1.8-ba53e6ae",
+  "td_commit": "ba53e6aefe05047ca11c476bfad519c5d580e7d5",
+  "built_at": "",
+  "format": "tar.gz",
+  "load_order": [
+    "libcryptox.so",
+    "libsslx.so",
+    "libtdjni.so"
+  ],
+  "abis": {
+    "arm64-v8a": {
+      "file": "tdlib/arm64-v8a/libtdjni.so.gz",
+      "format": "tar.gz",
+      "size": 21558816,
+      "gz_size": 9853160,
+      "gz_sha256": "325961f98449306e01ba452c31f8ed5158c6d48f301f096725772ddd09a85452",
+      "libs": {
+        "libcryptox.so": {
+          "size": 3599584,
+          "sha256": "118ee0ff5fbaf1524932c3ce8626bce2497164ad73f89c0d9cf05e8813e85c19"
+        },
+        "libsslx.so": {
+          "size": 654216,
+          "sha256": "494e9200bc64ae3989e9c394279ffae80f162f520a22abf22d475c9537d4c27d"
+        },
+        "libtdjni.so": {
+          "size": 17305016,
+          "sha256": "d4d68d1d9d4563c0a45e0607e543e3a96581cb3b91e5c3a3e3ff886313842c12"
+        }
+      }
+    },
+    "armeabi-v7a": {
+      "file": "tdlib/armeabi-v7a/libtdjni.so.gz",
+      "format": "tar.gz",
+      "size": 19095296,
+      "gz_size": 9653457,
+      "gz_sha256": "be74031fa876f005e8f239806ba51a4b0c2a492f666745ac1cd0c63fa0ceb90f",
+      "libs": {
+        "libcryptox.so": {
+          "size": 3458768,
+          "sha256": "ea4df9cf4f8dee722655f86ceafca6bffb9d4be1b47dc63a7b9f40ba428441cb"
+        },
+        "libsslx.so": {
+          "size": 657616,
+          "sha256": "257dc2e063d55db06fbb4624aba5a907044f34b8a90fdb289beaed414385354e"
+        },
+        "libtdjni.so": {
+          "size": 14978912,
+          "sha256": "21f8fde890eeaaff457c16f344a0c3ff120a7c7fb982cc863f82357c1d26f131"
+        }
+      }
+    }
+  }
+}
